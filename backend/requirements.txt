@@ -1,6 +1,5 @@
 fastapi
 uvicorn
 edge-tts
-requests
-faster-whisper
-numpy
+openai
+python-multipart

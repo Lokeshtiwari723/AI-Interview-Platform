@@ -7,7 +7,7 @@ import VideoInterview from "./video/VideoInterview";
 import { speakWithBrowser, unlockBrowserVoice } from "./browserVoice";
 import { supabase, supabaseReady } from "./supabaseClient";
 import ProfilePage, { ProfileMenu } from "./Profile";
-
+const API = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 const roles = [
 
   {
@@ -144,7 +144,7 @@ console.log("QUESTIONS:", currentQuestions);
 
     try {
       const response = await fetch(
-        `backend/speak?text=${encodeURIComponent(text)}`
+        `${API}/speak?text=${encodeURIComponent(text)}`
       );
 
       if (!response.ok) {
@@ -574,7 +574,7 @@ const finishInterview = async (finalAnswers = answers) => {
   setPage("result");
 
   try {
-    const response = await fetch("http://127.0.0.1:8000/evaluate", {
+    const response = await fetch(`${API}/evaluate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ role, level, answers: cleanedAnswers }),

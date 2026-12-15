@@ -14,7 +14,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
     await voice.stop();       // stop listening and wait until all text has arrived
 */
 
-const API = "http://127.0.0.1:8000";
+const API = (
+    import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 
 const FRAME_MS = 50; // how often the mic volume is checked
 const PAUSE_MS = 900; // silence after speech that closes one spoken part

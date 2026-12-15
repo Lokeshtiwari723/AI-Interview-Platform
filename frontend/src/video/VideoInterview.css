@@ -621,3 +621,11 @@
         width: 100%;
     }
 }
+
+.vi-ai-video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    background: #05050a;
+}

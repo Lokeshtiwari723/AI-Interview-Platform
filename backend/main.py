@@ -3,27 +3,37 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
+from openai import OpenAI, RateLimitError, BadRequestError
 import edge_tts
 import uuid
 import os
-import requests
 import json
-import io
 import re
-import wave
-import tempfile
-import threading
+import time
 import traceback
 
 app = FastAPI()
 
+# ------------------------------------------------------------
+# CORS: localhost for development + your deployed frontend.
+# On Render set  FRONTEND_URL=https://yourapp.vercel.app
+# (several URLs can be separated with commas)
+# ------------------------------------------------------------
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+]
+
+for url in os.environ.get("FRONTEND_URL", "").split(","):
+    url = url.strip().rstrip("/")
+    if url and url not in allowed_origins:
+        allowed_origins.append(url)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "Frontend",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -32,14 +42,97 @@ app.add_middleware(
 VOICE = "en-IN-NeerjaNeural"
 
 # ------------------------------------------------------------
-# SPEECH-TO-TEXT (Whisper) SETTINGS - used by Video Interview
+# GROQ SETTINGS (speech-to-text + answer evaluation)
 #
-# "distil-large-v3" = most accurate choice for English (about 1.5 GB, downloaded
-#                     once, a few seconds per answer on a MacBook Air)
-# "small.en"        = faster but makes more mistakes (about 500 MB)
-# If your Mac feels slow, change the line below to "small.en".
+# GROQ_API_KEY  : secret key. Set it in the terminal or in the Render
+#                 environment variables. NEVER write it in this file.
+# LLM_MODEL     : model used for evaluation (must exist in your Groq account)
+# WHISPER_MODEL : model used for speech-to-text
 # ------------------------------------------------------------
-WHISPER_MODEL_SIZE = "distil-large-v3"
+LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3-turbo")
+REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "low")
+
+_client = None
+
+
+def get_client():
+    global _client
+
+    if _client is None:
+        api_key = os.environ.get("GROQ_API_KEY")
+
+        if not api_key:
+            raise RuntimeError("GROQ_API_KEY is not set.")
+
+        _client = OpenAI(
+            base_url="https://api.groq.com/openai/v1",
+            api_key=api_key,
+            max_retries=0,   # retries are handled below (429 handling)
+            timeout=60,
+        )
+
+    return _client
+
+
+def _retry_after(error, default):
+    """Seconds to wait after a 429 error (uses the retry-after header if present)."""
+
+    try:
+        value = error.response.headers.get("retry-after")
+        if value:
+            return min(float(value), 20.0)
+    except Exception:
+        pass
+
+    return default
+
+
+def ask_json(prompt, max_tokens=2048):
+    """Sends a prompt to the Groq LLM and returns the answer as a Python dict.
+    If the free-tier limit (429) is hit, it waits and tries again."""
+
+    use_effort = LLM_MODEL.startswith("openai/gpt-oss") and bool(REASONING_EFFORT)
+    delays = [3, 8, 15]
+
+    for attempt in range(len(delays) + 1):
+        kwargs = {}
+
+        if use_effort:
+            kwargs["extra_body"] = {"reasoning_effort": REASONING_EFFORT}
+
+        try:
+            response = get_client().chat.completions.create(
+                model=LLM_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0,
+                max_completion_tokens=max_tokens,
+                response_format={"type": "json_object"},
+                **kwargs
+            )
+
+            return json.loads(response.choices[0].message.content)
+
+        except RateLimitError as error:
+            if attempt >= len(delays):
+                raise
+
+            wait = _retry_after(error, delays[attempt])
+            print(f"Groq rate limit, waiting {wait}s (try {attempt + 1})")
+            time.sleep(wait)
+
+        except BadRequestError:
+            # some models do not accept reasoning_effort: try once without it
+            if use_effort:
+                use_effort = False
+                continue
+
+            raise
+
+
+# ------------------------------------------------------------
+# SPEECH-TO-TEXT - used by Video Interview
+# ------------------------------------------------------------
 
 # A SHORT hint only. A long prompt makes Whisper repeat its words by mistake.
 BASE_PROMPT = (
@@ -78,30 +171,10 @@ def _question_terms(question):
     return terms[:8]
 
 
-_whisper_model = None
-_whisper_lock = threading.Lock()
-
-
-def get_whisper():
-    global _whisper_model
-
-    with _whisper_lock:
-        if _whisper_model is None:
-            from faster_whisper import WhisperModel
-
-            _whisper_model = WhisperModel(
-                WHISPER_MODEL_SIZE,
-                device="cpu",
-                compute_type="int8"
-            )
-
-    return _whisper_model
-
-
 @app.get("/")
 def home():
     return {"message": "Interview AI backend is running"}
-# Login, signup and history now live in Supabase (see frontend/src/supabaseClient.js).
+# Login, signup and history live in Supabase (see frontend/src/supabaseClient.js).
 
 
 @app.get("/speak")
@@ -136,106 +209,44 @@ async def speak(text: str):
     )
 
 
-# ------------------------------------------------------------
-# VIDEO INTERVIEW: SPEECH-TO-TEXT
-# ------------------------------------------------------------
-
 @app.get("/warmup")
 async def warmup():
-    """Loads the Whisper model so the first answer is not slow."""
+    """Kept so the frontend does not break. Groq needs no model loading,
+    so this only checks that the API key is available."""
 
-    try:
-        await run_in_threadpool(get_whisper)
-        return {"success": True}
-    except ImportError:
-        return {
-            "success": False,
-            "message": "faster-whisper is not installed. Run: pip install faster-whisper"
-        }
-    except Exception as error:
-        print("Warmup error:", error)
-        return {
-            "success": False,
-            "message": "Could not load the speech model."
-        }
+    if not os.environ.get("GROQ_API_KEY"):
+        return {"success": False, "message": "GROQ_API_KEY is not set on the server."}
+
+    return {"success": True}
 
 
-def _wav_to_array(data):
-    """Turns a 16-bit WAV (sent by the browser) into the audio array Whisper needs."""
-
-    import numpy as np
-
-    with wave.open(io.BytesIO(data), "rb") as wav:
-        channels = wav.getnchannels()
-        width = wav.getsampwidth()
-        rate = wav.getframerate()
-        frames = wav.readframes(wav.getnframes())
-
-    if width != 2:
-        raise ValueError("Only 16-bit WAV audio is supported.")
-
-    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-
-    if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
-
-    # Whisper wants 16000 Hz (the browser already sends 16000 Hz)
-    if rate != 16000 and len(audio) > 1:
-        target = int(len(audio) * 16000 / rate)
-        audio = np.interp(
-            np.linspace(0, len(audio) - 1, target),
-            np.arange(len(audio)),
-            audio
-        ).astype(np.float32)
-
-    return audio
-
-
-def _transcribe_audio(audio, question):
-    """audio = a numpy array (16 kHz) or the path of an audio file."""
-
-    model = get_whisper()
-
+def _transcribe_bytes(audio_bytes, filename, mime, question):
     prompt = BASE_PROMPT
     terms = _question_terms(question)
 
     if terms:
         prompt = f"{BASE_PROMPT}, {', '.join(terms)}."
 
-    with _whisper_lock:
-        # (no fixed temperature: Whisper then retries by itself when a
-        #  first try looks like garbage or repeats itself)
-        segments, _ = model.transcribe(
-            audio,
-            language="en",
-            beam_size=5,
-            vad_filter=True,
-            vad_parameters={
-                "threshold": 0.4,
-                "min_silence_duration_ms": 500,
-                "speech_pad_ms": 400
-            },
-            initial_prompt=prompt[:400],
-            condition_on_previous_text=False
-        )
+    delays = [3, 8]
 
-        parts = []
+    for attempt in range(len(delays) + 1):
+        try:
+            result = get_client().audio.transcriptions.create(
+                model=WHISPER_MODEL,
+                file=(filename, audio_bytes, mime),
+                language="en",
+                prompt=prompt[:400],
+                temperature=0,
+                response_format="json",
+            )
 
-        for segment in segments:
-            # skip segments that are probably silence / noise
-            if segment.no_speech_prob > 0.6 and segment.avg_logprob < -1.0:
-                continue
+            return (result.text or "").strip()
 
-            text = segment.text.strip()
+        except RateLimitError as error:
+            if attempt >= len(delays):
+                raise
 
-            if text:
-                parts.append(text)
-
-    return " ".join(parts).strip()
-
-
-def _transcribe_wav_bytes(audio_bytes, question):
-    return _transcribe_audio(_wav_to_array(audio_bytes), question)
+            time.sleep(_retry_after(error, delays[attempt]))
 
 
 @app.post("/transcribe")
@@ -249,42 +260,30 @@ async def transcribe(request: Request, question: str = ""):
 
     content_type = request.headers.get("content-type", "").lower()
 
-    tmp_path = None
+    if "wav" in content_type:
+        filename, mime = "answer.wav", "audio/wav"
+    elif "mp4" in content_type or "aac" in content_type:
+        filename, mime = "answer.m4a", "audio/mp4"
+    elif "ogg" in content_type:
+        filename, mime = "answer.ogg", "audio/ogg"
+    else:
+        filename, mime = "answer.webm", "audio/webm"
 
     try:
-        if "wav" in content_type:
-            # normal case: the browser sends a WAV
-            text = await run_in_threadpool(
-                _transcribe_wav_bytes,
-                audio_bytes,
-                question
-            )
-        else:
-            # any other audio format: save it and let Whisper decode the file
-            if "mp4" in content_type or "aac" in content_type:
-                suffix = ".m4a"
-            elif "ogg" in content_type:
-                suffix = ".ogg"
-            else:
-                suffix = ".webm"
-
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(audio_bytes)
-                tmp_path = tmp.name
-
-            text = await run_in_threadpool(
-                _transcribe_audio,
-                tmp_path,
-                question
-            )
+        text = await run_in_threadpool(
+            _transcribe_bytes,
+            audio_bytes,
+            filename,
+            mime,
+            question
+        )
 
         return {"success": True, "text": text}
 
-    except ImportError:
-        traceback.print_exc()
+    except RateLimitError:
         return {
             "success": False,
-            "message": "A speech package is missing. Run: pip install faster-whisper"
+            "message": "Speech service is busy. Please wait a minute and try again."
         }
 
     except Exception as error:
@@ -293,10 +292,6 @@ async def transcribe(request: Request, question: str = ""):
             "success": False,
             "message": f"Could not transcribe the audio ({type(error).__name__})."
         }
-
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
 
 
 # ------------------------------------------------------------
@@ -307,9 +302,6 @@ async def transcribe(request: Request, question: str = ""):
 #     score = (covered key points / all key points) x 10
 # so a wrong or irrelevant answer can never get "random partial marks".
 # ------------------------------------------------------------
-
-OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "llama3.2:3b"
 
 WRONG_PENALTY = 1.0   # marks (out of 10) removed for every wrong statement
 CORRECT_LIMIT = 0.8   # 80% or more of the key points covered = "Correct"
@@ -408,21 +400,7 @@ Return ONLY this JSON: {{"relevant": true}} or {{"relevant": false}}
 """
 
     try:
-        response = requests.post(
-            OLLAMA_URL,
-            json={
-                "model": OLLAMA_MODEL,
-                "prompt": prompt,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0, "num_predict": 30}
-            },
-            timeout=60
-        )
-
-        response.raise_for_status()
-
-        return json.loads(response.json()["response"]).get("relevant") is not False
+        return ask_json(prompt, max_tokens=512).get("relevant") is not False
 
     except Exception as error:
         print("Relevance check error:", error)
@@ -462,10 +440,18 @@ CANDIDATE ANSWER:
 Do these steps:
 
 1. Write 3 to 5 KEY POINTS that a correct answer to this question must contain.
-   Each key point must be a short, specific technical fact.
+   Each key point must be ONE short, specific technical fact (one idea only,
+   never a long sentence that joins several ideas).
+   Key points must be CORE CONCEPTS that a good candidate at this level is expected
+   to explain. Never use trivia as a key point: no company or author names,
+   release years, history, version numbers or licences.
+   Use no more than 4 key points. If the question has a short, simple answer,
+   3 key points are enough.
 
 2. For each key point decide if the candidate answer states it correctly.
-   - covered = true ONLY if the answer clearly and correctly says it.
+   - covered = true if the answer correctly states the core idea of that key point,
+     even in few words or without extra detail. Do not mark a key point as not
+     covered only because the answer is short.
      Copy the exact words from the candidate answer that prove it into "evidence".
    - covered = false if the answer is vague, off-topic, wrong, or only repeats
      words from the question. Then "evidence" must be "".
@@ -500,6 +486,8 @@ async def evaluate(data: dict):
     results = []
     total_score = 0
 
+    # answers are checked one by one (not in parallel) so the free-tier
+    # rate limit of Groq is not crossed
     for item in answers:
 
         question = item.get("question", "")
@@ -518,7 +506,9 @@ async def evaluate(data: dict):
 
         # symbols / random letters / "I don't know" / repeating the question -> 0, no AI needed
         # then a quick AI yes/no check that the answer is really about the question
-        if _is_junk_answer(answer, question) or not _is_real_attempt(question, answer):
+        if _is_junk_answer(answer, question) or not await run_in_threadpool(
+            _is_real_attempt, question, answer
+        ):
             results.append({
                 "question": question,
                 "answer": answer,
@@ -533,21 +523,7 @@ async def evaluate(data: dict):
 
         try:
 
-            response = requests.post(
-                OLLAMA_URL,
-                json={
-                    "model": OLLAMA_MODEL,
-                    "prompt": prompt,
-                    "stream": False,
-                    "format": "json",
-                    "options": {"temperature": 0}
-                },
-                timeout=120
-            )
-
-            response.raise_for_status()
-
-            evaluation = json.loads(response.json()["response"])
+            evaluation = await run_in_threadpool(ask_json, prompt, 2048)
 
             points = evaluation.get("key_points") or []
 
@@ -598,10 +574,13 @@ async def evaluate(data: dict):
             feedback = str(evaluation.get("feedback") or "").strip()
 
             if score <= 0:
-                feedback = "Incorrect answer. It does not correctly answer what the question asks."
-
                 if wrong:
-                    feedback += f" Wrong: {wrong[0]}"
+                    feedback = (
+                        "Incorrect answer. It does not correctly answer what the question asks."
+                        f" Wrong: {wrong[0]}"
+                    )
+                elif not feedback:
+                    feedback = "The answer is too incomplete. None of the key points is clearly covered."
             elif not feedback:
                 feedback = "Some key points are correct, but important points are missing."
 
@@ -620,12 +599,17 @@ async def evaluate(data: dict):
 
             print("Evaluation error:", error)
 
+            if isinstance(error, RateLimitError):
+                message = "AI service is busy (rate limit). Please try again in a minute."
+            else:
+                message = "AI evaluation failed."
+
             results.append({
                 "question": question,
                 "answer": answer,
                 "score": 0,
                 "status": "Evaluation Error",
-                "feedback": "AI evaluation failed.",
+                "feedback": message,
                 "missing_points": []
             })
 
@@ -684,10 +668,16 @@ async def evaluate(data: dict):
 
     improvement_areas = []
 
+    placeholder_points = {
+        "A relevant technical answer is required.",
+        "An answer is required.",
+    }
+
     for item in results:
         for point in item.get("missing_points", []):
             if (
                 point
+                and point not in placeholder_points
                 and point not in improvement_areas
             ):
                 improvement_areas.append(point)
